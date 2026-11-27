@@ -2,99 +2,100 @@ import RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
 import { CONFIG } from './config';
 import type { Input } from './input';
+import { tagCollider } from './systems/physics-events';
+
+export interface CarStats {
+  acceleration: number;
+  maxSpeed: number;
+  sideGrip: number;
+  brakeDecel: number;
+  boostCapacity: number;
+  boostRegen: number;
+  boostPower: number;
+  impactResistance: number;
+}
+
+export interface Paint {
+  color: string;
+  finish: 'gloss' | 'matte' | 'metallic' | 'pearl';
+  rim: string;
+  underglow: string | null;
+}
 
 export interface Car {
   chassisBody: RAPIER.RigidBody;
-  /**
-   * Compatibility stub. The old raycast vehicle is gone, but if main.ts still
-   * calls car.vehicle.updateVehicle(dt) it will keep compiling and do nothing.
-   * Safe to delete from both places later.
-   */
+  chassisColliderHandle: number;
   vehicle: { updateVehicle(dt: number): void };
-  group: THREE.Group;          // chassis + cabin + lights + wheels
-  wheelMeshes: THREE.Mesh[];   // [FL, FR, RL, RR]
-  update(input: Input, dt: number): void; // call once per FIXED physics step, BEFORE world.step()
-  getSpeed(): number;          // horizontal speed in m/s
+  group: THREE.Group;
+  wheelMeshes: THREE.Mesh[];
+  stats: CarStats;
+  boost: number;
+  enabled: boolean;
+  update(input: Input, dt: number, world: RAPIER.World): void;
+  getSpeed(): number;
+  getForwardSpeed(): number;
+  getLateralSpeed(): number;
   getPosition(): THREE.Vector3;
+  isGrounded(): boolean;
+  getGroundNormal(): THREE.Vector3;
   resetUpright(): void;
   resetToSpawn(spawn: { x: number; y: number; z: number }): void;
-  readonly flippedTime: number; // always 0: the car cannot flip in this model
+  setStats(stats: Partial<CarStats>): void;
+  setPaint(paint: Paint): void;
+  readonly flippedTime: number;
 }
 
 const C = CONFIG.car;
 
-/**
- * Arcade-feel tuning. Move into config.ts whenever you like.
- * (Existing config keys still used: chassisHalfExtents, chassisMass, trackWidth,
- *  wheelBase, wheelRadius, wheelHalfWidth, maxSpeed, maxReverseSpeed,
- *  autoReverseThreshold, steerLowSpeed, steerHighSpeed, steerSpeedFalloff,
- *  handbrakeGripFactor, spawn.)
- */
 const TUNE = {
-  acceleration: 22,        // m/s^2 at low speed (tapers toward maxSpeed)
-  reverseAcceleration: 14, // m/s^2 going backwards
-  brakeDecel: 40,          // m/s^2 when braking while moving forward
-  coastDecel: 4,           // m/s^2 rolling resistance when no pedal is pressed
-  handbrakeDecel: 6,       // m/s^2 extra slowdown while handbrake is held
-  sideGrip: 9,             // 1/s: how fast sideways sliding dies out (bigger = grippier)
-  steerSmoothing: 10,      // how quickly the wheels reach the target steering angle
-  maxYawRate: 2.6,         // rad/s cap on turning speed
-  handbrakeYawBoost: 1.5,  // extra rotation while handbrake is held (drift)
-  clearance: 0.25,         // m between ground and the visual underside of the body
-  cornerRadius: 0.12,      // rounded collider edges so low curbs don't snag the car
+  reverseAcceleration: 14,
+  coastDecel: 4,
+  handbrakeDecel: 6,
+  steerSmoothing: 10,
+  maxYawRate: 2.6,
+  handbrakeYawBoost: 1.5,
+  clearance: 0.25,
+  cornerRadius: 0.12,
 };
 
-/**
- * Arcade car: one dynamic rigid body, rotation locked to the Y axis (so it can
- * never flip), velocity driven directly each physics step.
- *
- * Conventions:
- *   - Body origin = wheel axle height. At rest the wheels touch y = 0.
- *   - Visual/physical forward = -Z local. Left steering = positive yaw (+Y).
- *   - Pressing left always turns the nose left, even when reversing.
- */
 export function createCar(
   world: RAPIER.World,
   spawn: { x: number; y: number; z: number },
 ): Car {
   const { x: hx, y: hy, z: hz } = C.chassisHalfExtents;
   const R = C.wheelRadius;
+  const bodyY = -R + TUNE.clearance + hy;
+  const topY = bodyY + hy * 2.1;
+  const bottomY = -R;
 
-  // Vertical layout (local space, origin at axle height).
-  const bodyY = -R + TUNE.clearance + hy;     // centre of the visible body box
-  const topY = bodyY + hy * 2.1;              // top of the cabin
-  const bottomY = -R;                         // collider reaches wheel-bottom level
-
-  // ---------- Rigid body ----------
   const chassisBody = world.createRigidBody(
     RAPIER.RigidBodyDesc.dynamic()
       .setTranslation(spawn.x, spawn.y, spawn.z)
-      .enabledRotations(false, true, false) // yaw only: no tipping, no flipping
+      .enabledRotations(false, true, false)
       .setCanSleep(false)
       .setCcdEnabled(true),
   );
 
   const rb = TUNE.cornerRadius;
   const halfH = (topY - bottomY) / 2;
-  world.createCollider(
+  const chassisCollider = world.createCollider(
     RAPIER.ColliderDesc.roundCuboid(hx - rb, halfH - rb, hz - rb, rb)
       .setTranslation(0, (topY + bottomY) / 2, 0)
       .setMass(C.chassisMass)
       .setFriction(0)
-      // Min rule: friction = min(car, other) = 0, so the car never gets
-      // slowed or stuck by sliding along ground or walls.
       .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Min)
-      .setRestitution(0.1),
+      .setRestitution(0.1)
+      .setActiveEvents(RAPIER.ActiveEvents.CONTACT_FORCE_EVENTS)
+      .setContactForceEventThreshold(200),
     chassisBody,
   );
+  tagCollider(chassisCollider.handle, 'car');
 
-  // ---------- Visual meshes (all positions are local to `group`) ----------
+  // Visual meshes (bodies, cabin, lights, wheels) — same as before.
   const group = new THREE.Group();
 
-  const bodyMesh = new THREE.Mesh(
-    new THREE.BoxGeometry(hx * 2, hy * 2, hz * 2),
-    new THREE.MeshStandardMaterial({ color: 0xd23c3c, roughness: 0.4, metalness: 0.3 }),
-  );
+  const bodyMat = new THREE.MeshStandardMaterial({ color: 0xd23c3c, roughness: 0.4, metalness: 0.3 });
+  const bodyMesh = new THREE.Mesh(new THREE.BoxGeometry(hx * 2, hy * 2, hz * 2), bodyMat);
   bodyMesh.position.set(0, bodyY, 0);
   bodyMesh.castShadow = true;
   bodyMesh.receiveShadow = true;
@@ -109,21 +110,16 @@ export function createCar(
   group.add(cabin);
 
   const lightGeo = new THREE.BoxGeometry(0.3, 0.15, 0.08);
-  const headMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff, emissive: 0xfff2c0, emissiveIntensity: 1.5,
-  });
-  const tailMat = new THREE.MeshStandardMaterial({
-    color: 0x330000, emissive: 0xff2200, emissiveIntensity: 0.8,
-  });
+  const headMat = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xfff2c0, emissiveIntensity: 1.5 });
+  const tailMat = new THREE.MeshStandardMaterial({ color: 0x330000, emissive: 0xff2200, emissiveIntensity: 0.8 });
   for (const side of [-1, 1]) {
     const head = new THREE.Mesh(lightGeo, headMat);
-    head.position.set(side * hx * 0.6, bodyY, -hz + 0.02); // nose = -Z
+    head.position.set(side * hx * 0.6, bodyY, -hz + 0.02);
     const tail = new THREE.Mesh(lightGeo, tailMat);
     tail.position.set(side * hx * 0.6, bodyY, hz - 0.02);
     group.add(head, tail);
   }
 
-  // Wheels: cylinder axis along X. Order [FL, FR, RL, RR]; front = -Z.
   const wheelDefs = [
     { x: -C.trackWidth, z: -C.wheelBase, front: true },
     { x: C.trackWidth, z: -C.wheelBase, front: true },
@@ -135,89 +131,113 @@ export function createCar(
   const wheelMat = new THREE.MeshStandardMaterial({ color: 0x1a1a1c, roughness: 0.9 });
   const wheelMeshes: THREE.Mesh[] = wheelDefs.map((d) => {
     const m = new THREE.Mesh(wheelGeo, wheelMat);
-    m.position.set(d.x, 0, d.z); // local to group: axle height
+    m.position.set(d.x, 0, d.z);
     m.castShadow = true;
     group.add(m);
     return m;
   });
 
-  // ---------- State + scratch objects ----------
-  let steerCur = 0;   // current (smoothed) steering angle in radians, + = left
-  let wheelSpin = 0;  // accumulated wheel roll angle
+  const stats: CarStats = {
+    acceleration: 22,
+    maxSpeed: C.maxSpeed,
+    sideGrip: 9,
+    brakeDecel: 40,
+    boostCapacity: 3.0,
+    boostRegen: 0.6,
+    boostPower: 2.2,
+    impactResistance: 1.0,
+  };
+
+  let boost = stats.boostCapacity;
+  let enabled = true;
+  let steerCur = 0;
+  let wheelSpin = 0;
+  let grounded = true;
+  const groundNormal = new THREE.Vector3(0, 1, 0);
+
   const tmpQuat = new THREE.Quaternion();
   const forward = new THREE.Vector3();
   const right = new THREE.Vector3();
-
   const approachZero = (v: number, amount: number) =>
     Math.abs(v) <= amount ? 0 : v - Math.sign(v) * amount;
 
-  function update(input: Input, dt: number): void {
+  function update(input: Input, dt: number, worldRef: RAPIER.World): void {
+    if (!enabled) return;
+
     const rot = chassisBody.rotation();
     tmpQuat.set(rot.x, rot.y, rot.z, rot.w);
-
-    // Flat forward/right vectors from the body's yaw.
     forward.set(0, 0, -1).applyQuaternion(tmpQuat);
     forward.y = 0;
     forward.normalize();
     right.set(-forward.z, 0, forward.x);
 
     const lin = chassisBody.linvel();
-    let vf = lin.x * forward.x + lin.z * forward.z; // speed along the nose
-    let vl = lin.x * right.x + lin.z * right.z;     // sideways slide
+    let vf = lin.x * forward.x + lin.z * forward.z;
+    let vl = lin.x * right.x + lin.z * right.z;
 
-    // ---- Throttle / brake / reverse ----
-    if (input.accelerate && !input.brake) {
-      const taper = 1 - 0.5 * Math.max(0, vf) / C.maxSpeed;
-      vf = Math.min(C.maxSpeed, vf + TUNE.acceleration * taper * dt);
-    } else if (input.brake && !input.accelerate) {
-      if (vf > C.autoReverseThreshold) {
-        vf = Math.max(0, vf - TUNE.brakeDecel * dt);
-      } else {
-        vf = Math.max(-C.maxReverseSpeed, vf - TUNE.reverseAcceleration * dt);
-      }
+    // Ground check via a short downward ray.
+    const t = chassisBody.translation();
+    const ray = new RAPIER.Ray(
+      { x: t.x, y: t.y, z: t.z },
+      { x: 0, y: -1, z: 0 },
+    );
+    // castRayAndGetNormal returns { normal, ... } on hit; null otherwise.
+    const hit = worldRef.castRayAndGetNormal(ray, C.wheelRadius + 0.3, true);
+    grounded = hit !== null;
+    if (hit) {
+      const n = hit.normal;
+      groundNormal.set(n.x, n.y, n.z);
+    } else {
+      groundNormal.set(0, 1, 0);
+    }
+
+    // Boost state (available in Phase 3; harmless now).
+    const wantBoost = input.boost && boost > 0 && vf > -0.5;
+    const boostMul = wantBoost ? stats.boostPower : 1;
+    if (wantBoost) boost = Math.max(0, boost - dt);
+    else boost = Math.min(stats.boostCapacity, boost + stats.boostRegen * dt);
+
+    // Throttle / brake / reverse.
+    const throttle = input.throttle;
+    const brakeIn = input.brakeAnalog;
+    if (throttle > 0 && brakeIn === 0) {
+      const taper = 1 - 0.5 * Math.max(0, vf) / stats.maxSpeed;
+      vf = Math.min(stats.maxSpeed * (wantBoost ? 1.3 : 1), vf + stats.acceleration * boostMul * taper * dt * throttle);
+    } else if (brakeIn > 0 && throttle === 0) {
+      if (vf > C.autoReverseThreshold) vf = Math.max(0, vf - stats.brakeDecel * dt * brakeIn);
+      else vf = Math.max(-C.maxReverseSpeed, vf - TUNE.reverseAcceleration * dt * brakeIn);
     } else {
       vf = approachZero(vf, TUNE.coastDecel * dt);
     }
 
-    // ---- Handbrake: slippery sides, slight slowdown, extra rotation ----
     const hb = input.handbrake;
     if (hb) vf = approachZero(vf, TUNE.handbrakeDecel * dt);
 
-    // ---- Lateral grip: sideways velocity decays; handbrake lets it slide ----
-    const grip = TUNE.sideGrip * (hb ? C.handbrakeGripFactor : 1);
+    const grip = stats.sideGrip * (hb ? C.handbrakeGripFactor : 1);
     vl *= Math.exp(-grip * dt);
 
-    chassisBody.setLinvel(
-      {
-        x: forward.x * vf + right.x * vl,
-        y: lin.y, // keep gravity / curb hops from physics
-        z: forward.z * vf + right.z * vl,
-      },
-      true,
-    );
+    if (grounded) {
+      chassisBody.setLinvel({ x: forward.x * vf + right.x * vl, y: lin.y, z: forward.z * vf + right.z * vl }, true);
+    } else {
+      // Airborne: keep the horizontal momentum, let gravity win.
+      chassisBody.setLinvel({ x: lin.x, y: lin.y, z: lin.z }, true);
+    }
 
-    // ---- Steering (bicycle model, speed-sensitive max angle) ----
+    // Steering.
     const speed = Math.hypot(vf, vl);
     const speedFactor = Math.min(1, speed / C.steerSpeedFalloff);
     const maxSteer = C.steerLowSpeed + (C.steerHighSpeed - C.steerLowSpeed) * speedFactor;
-
-    let target = 0;
-    if (input.steerLeft) target += maxSteer;
-    if (input.steerRight) target -= maxSteer;
+    const target = input.steer * maxSteer;
     steerCur += (target - steerCur) * Math.min(1, dt * TUNE.steerSmoothing);
 
-    // |vf| so that "left" turns the nose left whether going forward or reversing.
     let yaw = (Math.abs(vf) * Math.tan(steerCur)) / (2 * C.wheelBase);
     if (hb) yaw *= TUNE.handbrakeYawBoost;
     yaw = Math.max(-TUNE.maxYawRate, Math.min(TUNE.maxYawRate, yaw));
-    chassisBody.setAngvel({ x: 0, y: yaw, z: 0 }, true);
+    chassisBody.setAngvel({ x: 0, y: grounded ? yaw : yaw * 0.3, z: 0 }, true);
 
-    // ---- Visual sync ----
-    const t = chassisBody.translation();
+    // Visuals.
     group.position.set(t.x, t.y, t.z);
     group.quaternion.copy(tmpQuat);
-
-    // Forward roll = top of wheel moves toward -Z = negative rotation about X.
     wheelSpin -= (vf / R) * dt;
     for (let i = 0; i < 4; i++) {
       wheelMeshes[i].rotation.set(wheelSpin, wheelDefs[i].front ? steerCur : 0, 0, 'YXZ');
@@ -229,19 +249,41 @@ export function createCar(
     return Math.hypot(v.x, v.z);
   }
 
+  function getForwardSpeed(): number {
+    const rot = chassisBody.rotation();
+    tmpQuat.set(rot.x, rot.y, rot.z, rot.w);
+    forward.set(0, 0, -1).applyQuaternion(tmpQuat);
+    forward.y = 0;
+    forward.normalize();
+    const v = chassisBody.linvel();
+    return v.x * forward.x + v.z * forward.z;
+  }
+
+  function getLateralSpeed(): number {
+    const rot = chassisBody.rotation();
+    tmpQuat.set(rot.x, rot.y, rot.z, rot.w);
+    forward.set(0, 0, -1).applyQuaternion(tmpQuat);
+    forward.y = 0;
+    forward.normalize();
+    right.set(-forward.z, 0, forward.x);
+    const v = chassisBody.linvel();
+    return v.x * right.x + v.z * right.z;
+  }
+
   function getPosition(): THREE.Vector3 {
     const t = chassisBody.translation();
     return new THREE.Vector3(t.x, t.y, t.z);
   }
 
-  // Keep position and heading, drop to ground level, zero velocity.
+  function isGrounded(): boolean { return grounded; }
+  function getGroundNormal(): THREE.Vector3 { return groundNormal.clone(); }
+
   function resetUpright(): void {
     const t = chassisBody.translation();
     const r = chassisBody.rotation();
     tmpQuat.set(r.x, r.y, r.z, r.w);
     const e = new THREE.Euler().setFromQuaternion(tmpQuat, 'YXZ');
     const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, e.y, 0));
-
     chassisBody.setTranslation({ x: t.x, y: Math.max(t.y, C.spawn.y), z: t.z }, true);
     chassisBody.setRotation({ x: q.x, y: q.y, z: q.z, w: q.w }, true);
     chassisBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
@@ -257,19 +299,48 @@ export function createCar(
     steerCur = 0;
   }
 
-  // Place the meshes once so the first frame isn't at the origin.
+  function setStats(partial: Partial<CarStats>): void {
+    Object.assign(stats, partial);
+    boost = Math.min(boost, stats.boostCapacity);
+  }
+
+  function setPaint(p: Paint): void {
+    // Reuse the same material — just update properties.
+    bodyMat.color.set(p.color);
+    switch (p.finish) {
+      case 'gloss': bodyMat.roughness = 0.15; bodyMat.metalness = 0.1; break;
+      case 'matte': bodyMat.roughness = 0.9; bodyMat.metalness = 0.0; break;
+      case 'metallic': bodyMat.roughness = 0.3; bodyMat.metalness = 0.8; break;
+      case 'pearl': bodyMat.roughness = 0.2; bodyMat.metalness = 0.4; break;
+    }
+    // Rim colour placeholder — wheel material shared.
+    wheelMat.color.set(p.rim);
+  }
+
   group.position.set(spawn.x, spawn.y, spawn.z);
 
   return {
     chassisBody,
+    chassisColliderHandle: chassisCollider.handle,
     vehicle: { updateVehicle() {} },
     group,
     wheelMeshes,
+    stats,
+    get boost() { return boost; },
+    set boost(v: number) { boost = Math.max(0, Math.min(stats.boostCapacity, v)); },
+    get enabled() { return enabled; },
+    set enabled(v: boolean) { enabled = v; },
     update,
     getSpeed,
+    getForwardSpeed,
+    getLateralSpeed,
     getPosition,
+    isGrounded,
+    getGroundNormal,
     resetUpright,
     resetToSpawn,
+    setStats,
+    setPaint,
     flippedTime: 0,
   };
 }

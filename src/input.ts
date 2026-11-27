@@ -1,28 +1,50 @@
-// Keyboard state manager.
+// Analog-capable input. Keyboard maps to ±1/0/1; gamepad/touch (Phase 7) will
+// write the same analog fields. Legacy boolean getters are preserved so any
+// existing code that reads input.accelerate / .brake / .steerLeft still works.
 
 export class Input {
   private keys = new Set<string>();
-  // One-shot presses (consumed by handlers)
-  private pressedThisFrame = new Set<string>();
+  private pressed = new Set<string>();
+
+  // Analog fields (source of truth). +steer = left (matches car.ts convention).
+  steer = 0;
+  throttle = 0;
+  brakeAnalog = 0;
+  handbrake = false;
+  boost = false;
 
   constructor() {
     window.addEventListener('keydown', (e) => {
-      // Prevent page scroll on arrows / space
-      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) {
-        e.preventDefault();
-      }
+      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) e.preventDefault();
       const k = this.normalize(e.key);
-      if (!this.keys.has(k)) this.pressedThisFrame.add(k);
+      if (!this.keys.has(k)) this.pressed.add(k);
       this.keys.add(k);
+      this.recompute();
     });
     window.addEventListener('keyup', (e) => {
       this.keys.delete(this.normalize(e.key));
+      this.recompute();
     });
-    window.addEventListener('blur', () => this.keys.clear());
+    window.addEventListener('blur', () => {
+      this.keys.clear();
+      this.pressed.clear();
+      this.recompute();
+    });
   }
 
   private normalize(key: string): string {
     return key.length === 1 ? key.toLowerCase() : key;
+  }
+
+  private recompute(): void {
+    const left = this.keys.has('a') || this.keys.has('ArrowLeft');
+    const right = this.keys.has('d') || this.keys.has('ArrowRight');
+    // Keyboard steering is binary; gamepad/touch will overwrite these later.
+    this.steer = (left ? 1 : 0) + (right ? -1 : 0);
+    this.throttle = (this.keys.has('w') || this.keys.has('ArrowUp')) ? 1 : 0;
+    this.brakeAnalog = (this.keys.has('s') || this.keys.has('ArrowDown')) ? 1 : 0;
+    this.handbrake = this.keys.has(' ');
+    this.boost = this.keys.has('Shift');
   }
 
   isDown(...keys: string[]): boolean {
@@ -31,18 +53,16 @@ export class Input {
   }
 
   wasPressed(key: string): boolean {
-    return this.pressedThisFrame.has(key);
+    return this.pressed.has(key);
   }
 
-  // Call at end of frame to clear one-shot presses.
   endFrame(): void {
-    this.pressedThisFrame.clear();
+    this.pressed.clear();
   }
 
-  // --- Semantic getters ---
-  get accelerate(): boolean { return this.isDown('w', 'ArrowUp'); }
-  get brake(): boolean { return this.isDown('s', 'ArrowDown'); }
-  get steerLeft(): boolean { return this.isDown('a', 'ArrowLeft'); }
-  get steerRight(): boolean { return this.isDown('d', 'ArrowRight'); }
-  get handbrake(): boolean { return this.isDown(' '); }
+  // --- Legacy boolean getters (kept so nothing else breaks) ---
+  get accelerate(): boolean { return this.throttle > 0; }
+  get brake(): boolean { return this.brakeAnalog > 0; }
+  get steerLeft(): boolean { return this.steer > 0; }
+  get steerRight(): boolean { return this.steer < 0; }
 }

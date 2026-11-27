@@ -87,6 +87,34 @@ export const CONFIG = {
   hud: {
     hintFadeSeconds: 8,
   },
+// Add these top-level keys to the existing CONFIG object.
+
+features: {
+  dayNight: true,
+  weather: false,
+  traffic: false,
+  pedestrians: false,
+  police: false,
+  collectibles: false,
+  missions: false,
+  nitro: true,
+},
+
+worldV2: {
+  size: 1600,           // metres; 1.6 km x 1.6 km per spec
+  chunkSize: 128,       // metres
+  viewChunks: 3,        // visible radius in chunks
+  colliderChunks: 2,    // streamed collider radius
+},
+
+dayNight: {
+  dayLengthSeconds: 300,
+  startHour: 9,
+},
+
+// (features, worldV2, dayNight are read by the modules above.)
+
 } as const;
 
 export type Config = typeof CONFIG;
+
